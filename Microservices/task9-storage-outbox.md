@@ -15,11 +15,17 @@ Payment Service — PostgreSQL. Деньги требуют транзакций
 | id | uuid | primary key |
 | customer_id | uuid | not null |
 | pizzeria_id | uuid | not null |
-| status | varchar(32) | not null |
+| address_id | uuid | null; ссылка на адрес в Customer Service |
+| address_snapshot | jsonb | not null; снимок адреса на момент оформления |
+| status | varchar(32) | not null; значения lowercase: created, awaiting_payment, paid, cooking, delivering, done, cancelled, payment_failed |
 | version | integer | not null default 0 |
 | total_cents | bigint | not null |
+| payment_id | uuid | null; заполняется по PaymentCaptured, связь с Payment |
+| ready_at | timestamptz | null; плановое время готовности |
 | created_at | timestamptz | not null |
 | updated_at | timestamptz | not null |
+| payment_deadline_at | timestamptz | null; крайний срок окна reconciliation (проставляется как +15 мин при старте оплаты / переходе в payment_failed) |
+
 
 ### payments (Payment Service)
 
@@ -29,7 +35,7 @@ Payment Service — PostgreSQL. Деньги требуют транзакций
 | order_id | uuid | not null |
 | amount_cents | bigint | not null |
 | currency | varchar(3) | not null |
-| status | varchar(32) | not null |
+| status | varchar(32) | not null; значения lowercase: authorized, captured, failed, refunded |
 | version | integer | not null default 0 |
 | idempotency_key | varchar(128) | not null, unique |
 | created_at | timestamptz | not null |
@@ -39,18 +45,23 @@ Payment Service — PostgreSQL. Деньги требуют транзакций
 
 ### Статусы заказа
 
-awaiting_payment, paid, cooking, delivering, done, cancelled, payment_failed.
+created, awaiting_payment, paid, cooking, delivering, done, cancelled, payment_failed.
 
-Переход awaiting_payment → paid:
+Статус `payment_failed` не является терминальным в течение 15-минутного окна reconciliation (возможен переход `payment_failed → paid` при позднем подтверждении платежа); после истечения 15 минут статус становится терминальным.
+
+Переход awaiting_payment / payment_failed → paid (по `PaymentCaptured` в окне reconciliation):
 
     UPDATE orders
     SET status = 'paid',
+        payment_id = :payment_id,
         version = version + 1,
         updated_at = now()
     WHERE id = :order_id
-      AND status = 'awaiting_payment';
+      AND status IN ('awaiting_payment', 'payment_failed')
+      AND payment_deadline_at >= now()
+      AND version = :expected_version;
 
-Если UPDATE вернул 0 строк, воркер не публикует событие повторно и выходит: переход уже выполнен другим воркером или заказ в другом статусе.
+Воркер при 0 строк: переход уже выполнен другим воркером, окно reconciliation истекло или заказ в другом статусе; повторно событие `OrderPaid` не публикуется, воркер выходит (если платёж пришёл после окна 15 минут — создаётся задача на ручной возврат/разбор).
 
 ### Статусы платежа
 
@@ -63,9 +74,10 @@ authorized, captured, failed, refunded.
         version = version + 1,
         updated_at = now()
     WHERE id = :payment_id
-      AND status = 'authorized';
+      AND status = 'authorized'
+      AND version = :expected_version;
 
-Если UPDATE вернул 0 строк, воркер проверяет текущий статус: при captured завершает идемпотентно, при failed инициирует компенсацию, повторно не списывает.
+Воркер при 0 строк: проверяет текущий статус; при captured завершает идемпотентно, при failed инициирует компенсацию.
 
 ## 4. Outbox-таблица
 
@@ -79,10 +91,14 @@ authorized, captured, failed, refunded.
 | type | varchar(64) | тип события |
 | payload | jsonb | тело события |
 | status | varchar(16) | pending / published |
+| retry_count | integer | not null default 0 |
+| last_error | text | последняя ошибка публикации |
+| next_attempt_at | timestamptz | время следующей попытки |
 | created_at | timestamptz | время создания |
 | published_at | timestamptz | время публикации |
 
-Через outbox уходит событие OrderPaid.
+Индекс: `(status, next_attempt_at, created_at)` для выборки pending-сообщений.
+Через outbox уходят события `OrderPaid` и `OrderCancelled`.
 
 ### outbox (Payment Service)
 
@@ -94,7 +110,11 @@ authorized, captured, failed, refunded.
 | type | varchar(64) | тип события |
 | payload | jsonb | тело события |
 | status | varchar(16) | pending / published |
+| retry_count | integer | not null default 0 |
+| last_error | text | последняя ошибка публикации |
+| next_attempt_at | timestamptz | время следующей попытки |
 | created_at | timestamptz | время создания |
 | published_at | timestamptz | время публикации |
 
-Через outbox уходит событие PaymentCaptured.
+Индекс: `(status, next_attempt_at, created_at)`.
+Через outbox уходит событие `PaymentCaptured`.

@@ -12,35 +12,39 @@
 
 ## Путь запроса
 
+### Синхронная часть (до ответа клиенту)
+
 | Шаг | Кто → Кому | Что передаётся | Что происходит |
 |-----|------------|----------------|----------------|
-| 0 | Order → Profile | `GET /customers/{id}/addresses`, `GET /customers/{id}/preferences` | Получаем адрес и предпочтения (если профиль недоступен — берём адрес из тела запроса, fallback) |
-| 1 | Клиент → API Gateway → Order | `POST /orders`: `customer_id`, `pizzeria_id`, `items[]`, `Idempotency-Key` | Order принимает запрос |
-| 2 | Order → Catalog | `GET /products?ids=...&pizzeria_id=...` | Проверка цен и доступности товаров |
-| 3 | Catalog → Order | `products[]`: `id`, `price_cents`, `available` | Order пересчитывает сумму |
-| 4 | Order (локально) | — | Создаёт заказ в статусе `CREATED`, сохраняет `order_items` с зафиксированными ценами |
-| 5 | Order → Payment | `POST /payments`: `order_id`, `amount_cents`, `currency`, `Idempotency-Key` | Попытка списания |
-| 6 | Payment → Order | `payment_id`, `status = AUTHORIZED/CAPTURED` | Order фиксирует платёж, заказ → `PAID` |
-| 7 | Order (локально) | — | Заказ → `COOKING` (кухня внутри Order) |
-| 8 | Order → Delivery | `POST /deliveries`: `order_id`, `address`, `ready_at` | Создаётся доставка |
-| 9 | Delivery → Profile | `GET /couriers?on_shift=true` | Выбор свободного курьера (у курьера профиль в Profile) |
-| 10 | Order → (событие) Notification | `OrderPlaced`: `order_id`, `customer_id`, `items[]`, `total_cents` | Push/SMS клиенту — асинхронно |
-| 11 | Order → Клиент | `201 Created`: `order_id`, `status`, `total_cents` | Ответ клиенту |
+| 1 | Клиент → API Gateway → Order | POST /orders: customer_id, pizzeria_id, items[], delivery_address, Idempotency-Key | Order принимает запрос |
+| 2 | Order → Customer | GET /customers/{id}/addresses | Валидация адреса (зона доставки, формат); адрес также приходит в теле POST /orders |
+| 3 | Order → Catalog | GET /products?ids=...&pizzeria_id=... | Проверка цен и доступности |
+| 4 | Catalog → Order | products[]: id, price_cents, available | Order пересчитывает сумму |
+| 5 | Order (локально) | — | Создаёт заказ в статусе created, затем awaiting_payment |
+| 6 | Order → Delivery | GET /deliveries/availability: order_id, address_id | Проверка доступности доставки до списания денег |
+| 7 | Delivery → Courier | GET /couriers?on_shift=true | Проверка наличия свободного курьера на смене |
+| 8 | Order → Payment | POST /payments: order_id, amount_cents, currency, Idempotency-Key | Попытка списания (синхронно, таймаут 1,2 с) |
+| 9 | Order (локально) | — | При успешном ответе Payment: заказ → paid → cooking, запись OrderPaid в outbox |
+| 10 | Order → Клиент | 201 Created: order_id, status, total_cents | Ответ клиенту (или 202 Accepted при таймауте оплаты) |
+
+### Асинхронная часть (фоновая обработка через события)
+
+| Шаг | Кто → Кому | Событие / данные | Что происходит |
+|-----|------------|------------------|----------------|
+| 11 | Payment → Order | PaymentCaptured (payment_id, order_id, amount_cents, currency) | Резервное подтверждение оплаты через outbox (на случай таймаута на шаге 8 в окне reconciliation) |
+| 12 | Order → Delivery | OrderPaid (order_id, customer_id, address_id, address_snapshot, items[], total_cents, ready_at) | Delivery создаёт доставку и назначает курьера (публикует CourierAssigned) |
+| 13 | Order → Notification | OrderPaid | Notification отправляет клиенту push/SMS об успешной оплате |
+
+
 
 ## Что произойдёт, если сервис оплаты не ответит
 
-1. **Таймаут.** Order ждёт ответ Payment ограниченное время (например, 3 с). По истечении — считает вызов неуспешным.
-2. **Ретраи.** Order повторяет `POST /payments` с тем же `Idempotency-Key` (2 попытки, пауза с экспонентой). Payment по ключу понимает, что это повтор, и не списывает дважды.
-3. **Если ответа нет и после ретраев:**
-   - заказ **не переводится в `PAID`**, остаётся в `PAYMENT_PENDING` (или `PAYMENT_FAILED`);
-   - **Delivery не вызывается** — доставка не запускается;
-   - клиенту возвращается ошибка (`503 Service Unavailable` или `402 Payment Required`);
-   - Order публикует событие `PaymentFailed` → Notification уведомляет клиента.
-4. **Фоновое примирение (reconciliation).** Воркер периодически сверяет `PAYMENT_PENDING` заказы со статусом в Payment:
-   - если платёж всё-таки прошёл — заказ → `PAID` → `COOKING`, запускается Delivery;
-   - если платёж не прошёл — заказ `PAYMENT_FAILED`/`CANCELLED`, клиенту уведомление.
-5. **Идемпотентность.** Ключ `order_id` + попытка защищает от двойного списания при ретраях и при повторном примирении.
+1. Таймаут ответа 1,2 с, повтор 1 раз с паузой 0,3 с + джиттер, тот же Idempotency-Key.
+2. Если ответа нет после ретраев — заказ остаётся в awaiting_payment, клиенту 202 Accepted «оплата подтвердится позже».
+3. Delivery не вызывается, кухня не стартует.
+4. Reconciliation 15 минут: если платёж подтвердился — заказ → paid → cooking; если окончательный отказ — payment_failed.
+5. После окна reconciliation payment_failed становится терминальным.
 
 ## Примечание
 
-Задание выполнено до пересмотра границ в ДЗ №3: профиль клиента и курьера тогда был одним сервисом Profile. В ДЗ №3 он разделён на Customer и Courier; путь шага 0 идёт в Customer, шаг 9 — в Courier. Остальные шаги не меняются.
+Задание выполнено до пересмотра границ в ДЗ №3: профиль клиента и курьера тогда был одним сервисом Profile. В ДЗ №3 он разделён на Customer и Courier; путь шага 2 идёт в Customer, шаг 7 — в Courier. Остальные шаги не меняются.

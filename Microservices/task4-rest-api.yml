@@ -2,24 +2,26 @@ openapi: 3.0.3
 info:
   title: Order Service API
   version: 1.0.0
-  description: REST API сервиса заказов (доставка пиццы).
 
 paths:
   /v1/orders:
     get:
-      summary: Список заказов с фильтром и пагинацией
+      summary: Список заказов с фильтром, пагинацией и сортировкой
       parameters:
         - name: status
           in: query
           schema:
             type: string
-            enum: [CREATED, PAYMENT_PENDING, PAID, COOKING, DELIVERING, DONE, CANCELLED, PAYMENT_FAILED]
+            enum: [CREATED, AWAITING_PAYMENT, PAID, COOKING, DELIVERING, DONE, CANCELLED, PAYMENT_FAILED]
         - name: page
           in: query
           schema: { type: integer, minimum: 1, default: 1 }
         - name: size
           in: query
           schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: sort
+          in: query
+          schema: { type: string, default: "-created_at" }
       responses:
         '200':
           description: Список заказов
@@ -34,8 +36,17 @@ paths:
                   page: { type: integer }
                   size: { type: integer }
                   total: { type: integer }
+                  total_pages: { type: integer }
         '400':
-          description: Неверные параметры фильтра или пагинации
+          description: Неверные параметры
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Превышен лимит запросов
+          headers:
+            Retry-After:
+              schema: { type: integer }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -57,25 +68,38 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Order' }
+        '200':
+          description: Идемпотентный replay — возвращён исходный заказ
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
         '400':
           description: Ошибка валидации
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: Повторный запрос с тем же Idempotency-Key и другим телом
+          description: Idempotency-Key уже использован с другим телом
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '422':
-          description: Товар недоступен
+          description: Товар недоступен или адрес не подтверждён
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Превышен лимит запросов
+          headers:
+            Retry-After:
+              schema: { type: integer }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
   /v1/orders/{id}:
     get:
-      summary: Получить заказ по идентификатору
+      summary: Получить заказ
       parameters:
         - name: id
           in: path
@@ -93,7 +117,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
     patch:
-      summary: Изменить статус заказа
+      summary: Изменить статус заказа (только разрешённые переходы)
       parameters:
         - name: id
           in: path
@@ -105,10 +129,12 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status, expected_version]
+              required: [expected_version, transition]
               properties:
-                status: { type: string }
                 expected_version: { type: integer }
+                transition:
+                  type: string
+                  enum: [start_cooking, start_delivery, complete]
       responses:
         '200':
           description: Статус изменён
@@ -116,7 +142,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Order' }
         '400':
-          description: Недопустимый переход
+          description: Недопустимый transition
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -126,27 +152,15 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: Конфликт версий
+          description: Конфликт версий или недопустимый переход
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-    delete:
-      summary: Удалить черновик заказа
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        '204':
-          description: Черновик удалён
-        '404':
-          description: Заказ не найден
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '409':
-          description: Заказ уже оформлен
+        '429':
+          description: Превышен лимит запросов
+          headers:
+            Retry-After:
+              schema: { type: integer }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -169,7 +183,12 @@ paths:
                 reason: { type: string }
       responses:
         '202':
-          description: Отмена принята в обработку
+          description: Отмена принята в обработку (до pivot — переход в CANCELLED; после pivot — бизнес-отмена с запуском refund в Payment)
+        '400':
+          description: Недопустимый переход статуса
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '403':
           description: Нет прав на отмену
           content:
@@ -181,7 +200,15 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: Заказ уже в статусе COOKING, DELIVERING или DONE
+          description: Заказ уже в DONE или CANCELLED — отмена невозможна
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Превышен лимит запросов
+          headers:
+            Retry-After:
+              schema: { type: integer }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -210,6 +237,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Превышен лимит запросов
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
 components:
   schemas:
@@ -219,9 +254,22 @@ components:
         id: { type: string }
         customer_id: { type: string }
         pizzeria_id: { type: string }
-        status: { type: string }
+        status:
+          type: string
+          enum: [CREATED, AWAITING_PAYMENT, PAID, COOKING, DELIVERING, DONE, CANCELLED, PAYMENT_FAILED]
         version: { type: integer }
         total_cents: { type: integer }
+        payment_id: { type: string, nullable: true }
+        address_snapshot:
+          type: object
+          description: Снимок адреса на момент заказа; источник истины — Customer
+          properties:
+            street: { type: string }
+            building: { type: string }
+            apartment: { type: string }
+            source:
+              type: string
+              enum: [customer_service, client_snapshot]
         items:
           type: array
           items:
@@ -233,10 +281,17 @@ components:
         created_at: { type: string, format: date-time }
     CreateOrderRequest:
       type: object
-      required: [customer_id, pizzeria_id, items]
+      required: [customer_id, pizzeria_id, items, delivery_address]
       properties:
         customer_id: { type: string }
         pizzeria_id: { type: string }
+        delivery_address:
+          type: object
+          required: [street, building]
+          properties:
+            street: { type: string }
+            building: { type: string }
+            apartment: { type: string }
         items:
           type: array
           items:
