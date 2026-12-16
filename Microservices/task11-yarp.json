@@ -1,0 +1,75 @@
+{
+  "ReverseProxy": {
+    "Routes": {
+      "catalog-get": {
+        "ClusterId": "catalog",
+        "Match": { "Path": "/v1/catalog/{**catch-all}", "Methods": ["GET"] },
+        "AuthorizationPolicy": "anonymous"
+      },
+      "catalog-admin": {
+        "ClusterId": "catalog",
+        "Match": { "Path": "/v1/catalog/{**catch-all}", "Methods": ["POST", "PUT", "DELETE"] },
+        "AuthorizationPolicy": "admin"
+      },
+        "orders-client": {
+        "ClusterId": "orders",
+        "Match": { "Path": "/v1/orders/{**catch-all}", "Methods": ["GET", "POST"] },
+        "AuthorizationPolicy": "authenticated"
+      },
+      "orders-status-admin": {
+        "ClusterId": "orders",
+        "Match": { "Path": "/v1/orders/{id}", "Methods": ["PATCH"] },
+        "AuthorizationPolicy": "admin"
+      },
+
+      "customers": {
+        "ClusterId": "customers",
+        "Match": { "Path": "/v1/customers/{**catch-all}" },
+        "AuthorizationPolicy": "authenticated"
+      },
+      "payments-internal": {
+        "ClusterId": "payments",
+        "Match": { "Path": "/v1/payments/{**catch-all}" },
+        "AuthorizationPolicy": "internal-only"
+      },
+      "deliveries-internal": {
+        "ClusterId": "deliveries",
+        "Match": { "Path": "/v1/deliveries/{**catch-all}" },
+        "AuthorizationPolicy": "internal-only"
+      }
+    },
+    "Clusters": {
+      "catalog": {
+        "Destinations": { "d1": { "Address": "http://catalog:8080/" } },
+        "HealthCheck": { "Active": { "Enabled": true, "Path": "/health", "Interval": "00:00:10", "Timeout": "00:00:02", "Policy": "ConsecutiveFailures" } },
+        "HttpClient": { "RequestTimeout": "00:00:02" },
+        "ForwarderRequestConfig": { "ActivityTimeout": "00:00:02" }
+      },
+      "orders": {
+        "Destinations": { "d1": { "Address": "http://orders:8080/" } },
+        "HealthCheck": { "Active": { "Enabled": true, "Path": "/health", "Interval": "00:00:10", "Timeout": "00:00:02", "Policy": "ConsecutiveFailures" } },
+        "HttpClient": { "RequestTimeout": "00:00:04" },
+        "ForwarderRequestConfig": { "ActivityTimeout": "00:00:04" }
+      },
+      "customers": {
+        "Destinations": { "d1": { "Address": "http://customers:8080/" } },
+        "HealthCheck": { "Active": { "Enabled": true, "Path": "/health", "Interval": "00:00:10", "Timeout": "00:00:02", "Policy": "ConsecutiveFailures" } },
+        "HttpClient": { "RequestTimeout": "00:00:02" },
+        "ForwarderRequestConfig": { "ActivityTimeout": "00:00:02" }
+      },
+      "payments": {
+        "Destinations": { "d1": { "Address": "http://payments:8080/" } },
+        "HealthCheck": { "Active": { "Enabled": true, "Path": "/health", "Interval": "00:00:10", "Timeout": "00:00:02", "Policy": "ConsecutiveFailures" } },
+        "HttpClient": { "RequestTimeout": "00:00:02" },
+        "ForwarderRequestConfig": { "ActivityTimeout": "00:00:02" }
+      },
+      "deliveries": {
+        "Destinations": { "d1": { "Address": "http://deliveries:8080/" } },
+        "HealthCheck": { "Active": { "Enabled": true, "Path": "/health", "Interval": "00:00:10", "Timeout": "00:00:02", "Policy": "ConsecutiveFailures" } },
+        "HttpClient": { "RequestTimeout": "00:00:02" },
+        "ForwarderRequestConfig": { "ActivityTimeout": "00:00:02" }
+      }
+    }
+  }
+}
+

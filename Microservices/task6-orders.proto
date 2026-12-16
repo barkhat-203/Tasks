@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+
+package orders.v1;
+
+service OrderService {
+  rpc CreateOrder(CreateOrderRequest) returns (CreateOrderResponse);
+  rpc GetOrder(GetOrderRequest) returns (GetOrderResponse);
+  rpc CancelOrder(CancelOrderRequest) returns (CancelOrderResponse);
+  rpc StartCooking(StartCookingRequest) returns (StartCookingResponse);
+}
+
+message CreateOrderRequest {
+  string customer_id = 1;
+  string pizzeria_id = 2;
+  repeated CreateOrderItem items = 3;
+  string idempotency_key = 4;
+  DeliveryAddress delivery_address = 5;
+}
+
+message DeliveryAddress {
+  string street = 1;
+  string building = 2;
+  string apartment = 3;
+}
+
+message CreateOrderItem {
+  string product_id = 1;
+  int32 quantity = 2;
+}
+
+message OrderItem {
+  string product_id = 1;
+  int32 quantity = 2;
+  int64 price_cents = 3;
+}
+
+message CreateOrderResponse {
+  Order order = 1;
+}
+
+message GetOrderRequest {
+  string order_id = 1;
+}
+
+message GetOrderResponse {
+  Order order = 1;
+}
+
+message CancelOrderRequest {
+  string order_id = 1;
+  string reason = 2;
+}
+
+message CancelOrderResponse {
+  Order order = 1;
+}
+
+message StartCookingRequest {
+  string order_id = 1;
+  int32 expected_version = 2;
+}
+
+message StartCookingResponse {
+  Order order = 1;
+}
+
+message Order {
+  string order_id = 1;
+  string customer_id = 2;
+  string pizzeria_id = 3;
+  repeated OrderItem items = 4;
+  string status = 5;
+  int32 version = 6;
+  int64 total_cents = 7;
+  google.protobuf.Timestamp created_at = 8;
+  string payment_id = 9;
+  DeliveryAddress address_snapshot = 10;
+}
+
